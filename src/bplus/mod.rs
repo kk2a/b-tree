@@ -1,0 +1,694 @@
+pub mod node;
+pub mod pool;
+
+use node::NodeId;
+use pool::NodePool;
+
+use crate::bplus::node::{InternalNode, LeafNode};
+
+#[derive(Debug)]
+pub struct BplusTree<K, V> {
+    pool: NodePool<K, V>,
+    root: Option<NodeId>,
+    degree: usize,
+}
+
+enum InsertResult<K> {
+    AlreadyExists,
+    InsertCompleted,
+    Split(K, NodeId),
+}
+
+enum DeleteResult {
+    NoExists,
+    DeleteCompleted,
+    Underflow,
+}
+
+impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
+    pub fn new(degree: usize) -> Self {
+        assert!(degree > 0);
+        Self {
+            pool: NodePool::new(),
+            root: None,
+            degree,
+        }
+    }
+
+    pub fn search(&self, key: &K) -> Option<&V> {
+        let mut now = self.root?;
+        loop {
+            let node = self.pool.get(now);
+            let bin_res = node.keys().binary_search(key);
+            if node.is_leaf() {
+                return match bin_res {
+                    Ok(i) => Some(&node.values()[i]),
+                    Err(_) => None,
+                };
+            }
+
+            now = node.children()[match bin_res {
+                Ok(i) => i + 1,
+                Err(i) => i,
+            }]
+        }
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> bool {
+        if let None = self.root {
+            let (root_id, root) = self.pool.alloc_leaf();
+            *root.keys_mut() = vec![key];
+            *root.values_mut() = vec![value];
+            self.root = Some(root_id);
+            return true;
+        }
+
+        let root = self.root.unwrap();
+        match self.insert_inner(root, key, value) {
+            InsertResult::AlreadyExists => false,
+            InsertResult::InsertCompleted => true,
+            InsertResult::Split(new_key, new_id) => {
+                let (new_root_id, new_root) = self.pool.alloc_internal();
+                *new_root.children_mut() = vec![root, new_id];
+                *new_root.keys_mut() = vec![new_key];
+                self.root = Some(new_root_id);
+                true
+            }
+        }
+    }
+
+    // seg木のようにするなら，索引の変更を毎回しないといけないが，ここでは必要ない
+    // underflowで兄弟から借りる時に変更が起きる（これは，親のみに影響）
+    pub fn delete(&mut self, key: K) -> bool {
+        if let None = self.root {
+            return false;
+        }
+
+        let root = self.root.unwrap();
+        self.delete_inner(root, key);
+        todo!()
+    }
+
+    fn insert_inner(&mut self, now: NodeId, key: K, value: V) -> InsertResult<K> {
+        let (idx, next_id) = {
+            let node = self.pool.get(now);
+            let idx = match node.keys().binary_search(&key) {
+                Ok(i) => {
+                    if node.is_leaf() {
+                        return InsertResult::AlreadyExists;
+                    }
+                    i + 1
+                }
+                Err(i) => i,
+            };
+
+            let next_id = if node.is_leaf() {
+                None
+            } else {
+                Some(node.children()[idx])
+            };
+
+            (idx, next_id)
+        };
+
+        if let Some(next) = next_id {
+            match self.insert_inner(next, key, value) {
+                InsertResult::AlreadyExists => InsertResult::AlreadyExists,
+                InsertResult::InsertCompleted => InsertResult::InsertCompleted,
+                InsertResult::Split(new_key, new_id) => {
+                    let node = self.pool.get_mut(now);
+                    node.keys_mut().insert(idx, new_key);
+                    node.children_mut().insert(idx + 1, new_id);
+                    if self.is_over(now) {
+                        let (parent_key, new_internal_id) = self.split_internal(now);
+                        InsertResult::Split(parent_key, new_internal_id)
+                    } else {
+                        InsertResult::InsertCompleted
+                    }
+                }
+            }
+        } else {
+            let node = self.pool.get_mut(now);
+            node.keys_mut().insert(idx, key);
+            node.values_mut().insert(idx, value);
+
+            if self.is_over(now) {
+                let (parent_key, new_leaf_id) = self.split_leaf(now);
+                InsertResult::Split(parent_key, new_leaf_id)
+            } else {
+                InsertResult::InsertCompleted
+            }
+        }
+    }
+
+    fn delete_inner(&mut self, now: NodeId, key: K) -> DeleteResult {
+        let (idx, next_id) = {
+            let node = self.pool.get(now);
+            let idx = match self.pool.get(now).keys().binary_search(&key) {
+                Ok(i) => {
+                    if self.pool.get(now).is_leaf() {
+                        i
+                    } else {
+                        i + 1
+                    }
+                }
+                Err(i) => {
+                    if self.pool.get(now).is_leaf() {
+                        return DeleteResult::NoExists;
+                    }
+                    i
+                }
+            };
+
+            let next_id = if node.is_leaf() {
+                None
+            } else {
+                Some(node.children()[idx])
+            };
+
+            (idx, next_id)
+        };
+
+        if let Some(next) = next_id {
+            match self.delete_inner(next, key) {
+                DeleteResult::DeleteCompleted => DeleteResult::DeleteCompleted,
+                DeleteResult::NoExists => DeleteResult::NoExists,
+                DeleteResult::Underflow => {
+                    if idx < self.pool.get(now).keys().len() {
+                        self.merge(now, idx)
+                    } else {
+                        // idx = keys.len > 0
+                        self.merge(now, idx - 1);
+                    }
+                    todo!()
+                }
+            }
+        } else {
+            let node = self.pool.get_mut(now);
+            node.keys_mut().remove(idx);
+            node.values_mut().remove(idx);
+            if self.is_under(now) {
+                DeleteResult::Underflow
+            } else {
+                DeleteResult::DeleteCompleted
+            }
+        }
+    }
+
+    /**
+     * 葉なら最大2k-1個
+     * 内部なら最大2k個
+     */
+    fn is_over(&self, id: NodeId) -> bool {
+        let node = self.pool.get(id);
+        node.keys().len() >= 2 * self.degree + (!node.is_leaf() as usize)
+    }
+
+    fn is_under(&self, id: NodeId) -> bool {
+        let node = self.pool.get(id);
+        node.keys().len()
+            < if self.root == Some(id) {
+                1
+            } else {
+                self.degree
+            }
+    }
+
+    fn split_leaf(&mut self, old_leaf_id: NodeId) -> (K, NodeId) {
+        let (new_keys, new_values, new_next) = {
+            let old_leaf = self.pool.get_mut(old_leaf_id);
+            let new_keys = old_leaf.keys_mut().split_off(self.degree);
+            let new_values = old_leaf.values_mut().split_off(self.degree);
+            let new_next = *old_leaf.next();
+            (new_keys, new_values, new_next)
+        };
+
+        let (new_leaf_id, new_leaf) = self.pool.alloc_leaf();
+        *new_leaf.keys_mut() = new_keys;
+        *new_leaf.values_mut() = new_values;
+        *new_leaf.next_mut() = new_next;
+        *new_leaf.prev_mut() = Some(old_leaf_id);
+        let parent_key = new_leaf.keys()[0].clone();
+        if let Some(id) = new_next {
+            *self.pool.get_mut(id).prev_mut() = Some(new_leaf_id);
+        }
+        *self.pool.get_mut(old_leaf_id).next_mut() = Some(new_leaf_id);
+
+        (parent_key, new_leaf_id)
+    }
+
+    // deleteでも使いまわしができる
+    fn split_internal(&mut self, old_internal_id: NodeId) -> (K, NodeId) {
+        let (new_keys, new_children, parent_key) = {
+            let old_node = self.pool.get_mut(old_internal_id);
+            let new_keys = old_node.keys_mut().split_off(self.degree + 1);
+            let parent_key = old_node.keys_mut().pop().unwrap();
+            let new_children = old_node.children_mut().split_off(self.degree + 1);
+            (new_keys, new_children, parent_key)
+        };
+
+        let (new_internal_id, new_internal) = self.pool.alloc_internal();
+        *new_internal.keys_mut() = new_keys;
+        *new_internal.children_mut() = new_children;
+
+        (parent_key, new_internal_id)
+    }
+
+    fn merge(&mut self, now: NodeId, idx: usize) {
+        // now Nodeの(idx, idx + 1)を結合させる．一つ下がleafかどうかで挙動が変わる
+        match self.pool.get_mut(self.pool.get(now).children()[idx]) {
+            Node::Internal(InternalNode { keys, children }) => {
+                let right_keys = std::mem::take(keys);
+                let right_children = std::mem::take(children);
+                let left_node = self.pool.get_mut()
+            }
+            Node::Leaf(LeafNode {
+                keys,
+                values,
+                prev,
+                next,
+                ..
+            }) => {}
+        }
+        if self.pool.get(self.pool.get(now).children()[idx]).is_leaf() {
+            // keyにpush
+            // valuesにpush
+            // nextをもとのnextに変更
+            // node.keys_mut().
+        } else {
+            // keyにtmp1と右のkeyをpush
+            // のみ
+            node.keys_mut().push(tmp1).append()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Debug;
+    use std::time::Instant;
+
+    fn assert_keys_sorted<K: Ord + Debug>(keys: &[K]) {
+        for i in 1..keys.len() {
+            assert!(keys[i - 1] < keys[i], "keys not sorted");
+        }
+    }
+
+    fn assert_leaf_links<K: Ord + Debug, V: Clone>(tree: &BplusTree<K, V>) {
+        let Some(mut current) = tree.root else {
+            return;
+        };
+
+        let leftmost_leaf = loop {
+            let node = tree.pool.get(current);
+            if node.is_leaf() {
+                break current;
+            }
+            current = node.children()[0];
+        };
+
+        let mut prev: Option<NodeId> = None;
+        let mut current_leaf = Some(leftmost_leaf);
+        let mut last_key: Option<&K> = None;
+
+        while let Some(leaf_id) = current_leaf {
+            let leaf = tree.pool.get(leaf_id);
+            let values = leaf.values();
+
+            assert_eq!(
+                values.len(),
+                leaf.keys().len(),
+                "leaf values/keys length mismatch"
+            );
+            assert_keys_sorted(leaf.keys());
+
+            if let Some(prev_id) = prev {
+                assert_eq!(*leaf.prev(), Some(prev_id), "prev link mismatch");
+            } else {
+                assert_eq!(*leaf.prev(), None, "leftmost leaf has prev");
+            }
+
+            if let Some(last) = last_key {
+                if let Some(first) = leaf.keys().first() {
+                    assert!(last <= first, "leaf chain not sorted");
+                }
+            }
+
+            last_key = leaf.keys().last();
+            prev = Some(leaf_id);
+            current_leaf = *leaf.next();
+        }
+    }
+
+    fn assert_node_invariants<K: Ord + Clone + Debug, V: Clone>(
+        tree: &BplusTree<K, V>,
+        node_id: NodeId,
+        min_key: Option<K>,
+        max_key: Option<K>,
+    ) -> (K, K) {
+        let node = tree.pool.get(node_id);
+        assert_keys_sorted(node.keys());
+
+        if node.is_leaf() {
+            let values = node.values();
+            assert_eq!(
+                values.len(),
+                node.keys().len(),
+                "leaf values/keys length mismatch"
+            );
+            if let Some(min) = min_key.as_ref() {
+                for key in node.keys() {
+                    assert!(key >= min, "leaf key below min bound");
+                }
+            }
+            if let Some(max) = max_key.as_ref() {
+                for key in node.keys() {
+                    assert!(key < max, "leaf key above max bound");
+                }
+            }
+
+            let first = node.keys().first().unwrap().clone();
+            let last = node.keys().last().unwrap().clone();
+            (first, last)
+        } else {
+            let children = node.children();
+            assert_eq!(
+                children.len(),
+                node.keys().len() + 1,
+                "children/keys count mismatch"
+            );
+
+            let mut child_mins = Vec::with_capacity(children.len());
+            let mut child_maxs = Vec::with_capacity(children.len());
+
+            for (i, &child_id) in children.iter().enumerate() {
+                let lower = if i == 0 {
+                    min_key.clone()
+                } else {
+                    Some(node.keys()[i - 1].clone())
+                };
+                let upper = if i == node.keys().len() {
+                    max_key.clone()
+                } else {
+                    Some(node.keys()[i].clone())
+                };
+                let (cmin, cmax) = assert_node_invariants(tree, child_id, lower, upper);
+                child_mins.push(cmin);
+                child_maxs.push(cmax);
+            }
+
+            for i in 0..node.keys().len() {
+                assert_eq!(
+                    node.keys()[i],
+                    child_mins[i + 1],
+                    "internal key not equal to right subtree min"
+                );
+            }
+
+            (
+                child_mins.first().unwrap().clone(),
+                child_maxs.last().unwrap().clone(),
+            )
+        }
+    }
+
+    fn assert_bplus_invariants<K: Ord + Clone + Debug, V: Clone>(tree: &BplusTree<K, V>) {
+        let Some(root) = tree.root else {
+            return;
+        };
+
+        let root_node = tree.pool.get(root);
+        if !root_node.is_leaf() {
+            assert!(
+                root_node.children().len() >= 2,
+                "root internal node has too few children"
+            );
+        }
+
+        let _ = assert_node_invariants(tree, root, None, None);
+        assert_leaf_links(tree);
+    }
+
+    #[test]
+    fn test_insert_single_element() {
+        let mut tree = BplusTree::new(2);
+        assert!(tree.insert(10, "ten".to_string()));
+        assert_eq!(tree.search(&10), Some(&"ten".to_string()));
+    }
+
+    #[test]
+    fn test_insert_duplicate() {
+        let mut tree = BplusTree::new(2);
+        assert!(tree.insert(10, "ten".to_string()));
+        assert!(tree.insert(20, "twenty".to_string()));
+        assert!(tree.insert(30, "thirty".to_string()));
+        assert!(tree.insert(40, "forty".to_string()));
+        assert!(tree.insert(50, "fifty".to_string()));
+        assert!(!tree.insert(10, "ten_again".to_string()));
+        assert!(!tree.insert(20, "twenty_again".to_string()));
+        assert!(!tree.insert(30, "thirty_again".to_string()));
+        assert!(!tree.insert(40, "forty_again".to_string()));
+        assert!(!tree.insert(50, "fifty_again".to_string()));
+    }
+
+    #[test]
+    fn test_insert_duplicate_medium() {
+        use rand::seq::SliceRandom;
+        use rand::thread_rng;
+
+        let mut tree = BplusTree::new(2);
+        let mut pairs: Vec<(i32, String)> = (1..=20).map(|i| (i, format!("value_{i}"))).collect();
+        let mut rng = thread_rng();
+        pairs.shuffle(&mut rng);
+
+        for (k, v) in &pairs {
+            assert!(tree.insert(k, v));
+        }
+        for (k, v) in &pairs {
+            assert!(!tree.insert(k, v));
+        }
+    }
+
+    #[test]
+    fn test_insert_multiple_no_split() {
+        let mut tree = BplusTree::new(3);
+        assert!(tree.insert(10, "ten".to_string()));
+        assert!(tree.insert(20, "twenty".to_string()));
+        assert!(tree.insert(5, "five".to_string()));
+
+        assert_eq!(tree.search(&5), Some(&"five".to_string()));
+        assert_eq!(tree.search(&10), Some(&"ten".to_string()));
+        assert_eq!(tree.search(&20), Some(&"twenty".to_string()));
+        assert_eq!(tree.search(&15), None);
+    }
+
+    #[test]
+    fn test_insert_with_leaf_split() {
+        let mut tree = BplusTree::new(2);
+        assert!(tree.insert(10, "ten".to_string()));
+        assert!(tree.insert(20, "twenty".to_string()));
+        assert!(tree.insert(30, "thirty".to_string()));
+        assert!(tree.insert(40, "forty".to_string()));
+        assert!(tree.insert(50, "fifty".to_string()));
+
+        assert_eq!(tree.search(&10), Some(&"ten".to_string()));
+        assert_eq!(tree.search(&20), Some(&"twenty".to_string()));
+        assert_eq!(tree.search(&30), Some(&"thirty".to_string()));
+        assert_eq!(tree.search(&40), Some(&"forty".to_string()));
+        assert_eq!(tree.search(&50), Some(&"fifty".to_string()));
+    }
+
+    #[test]
+    fn test_insert_descending_order() {
+        let mut tree = BplusTree::new(2);
+        assert!(tree.insert(50, "fifty".to_string()));
+        assert!(tree.insert(40, "forty".to_string()));
+        assert!(tree.insert(30, "thirty".to_string()));
+        assert!(tree.insert(20, "twenty".to_string()));
+        assert!(tree.insert(10, "ten".to_string()));
+
+        assert_eq!(tree.search(&10), Some(&"ten".to_string()));
+        assert_eq!(tree.search(&20), Some(&"twenty".to_string()));
+        assert_eq!(tree.search(&30), Some(&"thirty".to_string()));
+        assert_eq!(tree.search(&40), Some(&"forty".to_string()));
+        assert_eq!(tree.search(&50), Some(&"fifty".to_string()));
+    }
+
+    #[test]
+    fn test_insert_many_elements() {
+        let mut tree = BplusTree::new(3);
+
+        // 1から20まで挿入
+        for i in 1..=20 {
+            assert!(tree.insert(i, format!("value_{}", i)));
+        }
+
+        // すべて検索できることを確認
+        for i in 1..=20 {
+            assert_eq!(tree.search(&i), Some(&format!("value_{}", i)));
+        }
+
+        // 存在しないキーは見つからない
+        assert_eq!(tree.search(&0), None);
+        assert_eq!(tree.search(&21), None);
+    }
+
+    #[test]
+    fn test_leaf_links_after_multiple_splits() {
+        let mut tree = BplusTree::new(2);
+
+        // 大量の要素を挿入して複数回のスプリットを発生させる
+        for i in 1..=30 {
+            tree.insert(i, format!("value_{}", i));
+        }
+
+        // 最も左の葉を見つける
+        let mut current = tree.root.unwrap();
+        let leftmost_leaf = loop {
+            let node = tree.pool.get(current);
+            if node.is_leaf() {
+                break current;
+            }
+            current = node.children()[0];
+        };
+
+        // 葉ノードのチェーンが途切れていないことを確認
+        let mut leaf_count = 0;
+        let mut collected_keys = Vec::new();
+        let mut collected_values = Vec::new();
+        let mut current_leaf = Some(leftmost_leaf);
+
+        while let Some(leaf_id) = current_leaf {
+            leaf_count += 1;
+            let leaf = tree.pool.get(leaf_id);
+            collected_keys.extend(leaf.keys().clone());
+            collected_values.extend(leaf.values().clone());
+
+            // prev と next の一貫性をチェック
+            if let Some(next_id) = *leaf.next() {
+                let next_leaf = tree.pool.get(next_id);
+                assert_eq!(*next_leaf.prev(), Some(leaf_id));
+            }
+
+            current_leaf = *leaf.next();
+        }
+
+        // すべてのキーとバリューが含まれていることを確認
+        assert_eq!(collected_keys, (1..=30).collect::<Vec<_>>());
+        assert_eq!(
+            collected_values,
+            (1..=30).map(|i| format!("value_{}", i)).collect::<Vec<_>>()
+        );
+        assert!(leaf_count > 1); // 複数の葉ノードが存在することを確認
+    }
+
+    #[test]
+    fn test_leaf_links_descending_insertion() {
+        let mut tree = BplusTree::new(3);
+
+        // 降順で挿入
+        for i in (1..=15).rev() {
+            tree.insert(i, format!("value_{}", i));
+        }
+
+        // 最も左の葉を見つける
+        let mut current = tree.root.unwrap();
+        let leftmost_leaf = loop {
+            let node = tree.pool.get(current);
+            if node.is_leaf() {
+                break current;
+            }
+            current = node.children()[0];
+        };
+
+        // next を辿ってキーとバリューを収集
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        let mut current_leaf = Some(leftmost_leaf);
+
+        while let Some(leaf_id) = current_leaf {
+            let leaf = tree.pool.get(leaf_id);
+            keys.extend(leaf.keys().clone());
+            values.extend(leaf.values().clone());
+            current_leaf = *leaf.next();
+        }
+
+        // 降順で挿入しても、葉ノードは昇順に保たれる
+        assert_eq!(keys, (1..=15).collect::<Vec<_>>());
+        assert_eq!(
+            values,
+            (1..=15).map(|i| format!("value_{}", i)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_invariants_each_insert() {
+        let mut tree = BplusTree::new(3);
+
+        for i in 1..=200 {
+            assert!(tree.insert(i, format!("value_{}", i)));
+            assert_bplus_invariants(&tree);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_large_time_limit_deg_4() {
+        let mut tree = BplusTree::new(4);
+        let n = 200000;
+        let start = Instant::now();
+
+        for i in 1..=n {
+            tree.insert(i, format!("value_{}", i));
+        }
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs_f64() <= 1.0,
+            "insert took too long: {:?}",
+            elapsed
+        );
+        assert_bplus_invariants(&tree);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_large_time_limit_deg_20() {
+        let mut tree = BplusTree::new(20);
+        let n = 200000;
+        let start = Instant::now();
+
+        for i in 1..=n {
+            tree.insert(i, format!("value_{}", i));
+        }
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs_f64() <= 1.0,
+            "insert took too long: {:?}",
+            elapsed
+        );
+        assert_bplus_invariants(&tree);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_insert_large_time_limit_deg_100() {
+        let mut tree = BplusTree::new(100);
+        let n = 200000;
+        let start = Instant::now();
+
+        for i in 1..=n {
+            tree.insert(i, format!("value_{}", i));
+        }
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs_f64() <= 1.0,
+            "insert took too long: {:?}",
+            elapsed
+        );
+        assert_bplus_invariants(&tree);
+    }
+}
