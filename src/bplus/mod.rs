@@ -4,13 +4,11 @@ pub mod pool;
 use node::NodeId;
 use pool::NodePool;
 
-use crate::bplus::node::{InternalNode, LeafNode};
-
 #[derive(Debug)]
 pub struct BplusTree<K, V> {
     pool: NodePool<K, V>,
     root: Option<NodeId>,
-    degree: usize,
+    k: usize,
 }
 
 enum InsertResult<K> {
@@ -31,7 +29,7 @@ impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
         Self {
             pool: NodePool::new(),
             root: None,
-            degree,
+            k: degree,
         }
     }
 
@@ -78,15 +76,28 @@ impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
     }
 
     // seg木のようにするなら，索引の変更を毎回しないといけないが，ここでは必要ない
-    // underflowで兄弟から借りる時に変更が起きる（これは，親のみに影響）
+    // underflowで兄弟から借りる時にkey変更が起きる（これは，親のみに影響）
     pub fn delete(&mut self, key: K) -> bool {
         if let None = self.root {
             return false;
         }
 
         let root = self.root.unwrap();
-        self.delete_inner(root, key);
-        todo!()
+        match self.delete_inner(root, key) {
+            DeleteResult::DeleteCompleted => true,
+            DeleteResult::NoExists => false,
+            DeleteResult::Underflow => {
+                assert_eq!(self.pool.get(root).keys().len(), 0);
+
+                self.root = if self.pool.get(root).is_leaf() {
+                    None
+                } else {
+                    Some(self.pool.get(root).children()[0])
+                };
+                self.pool.free(root);
+                true
+            }
+        }
     }
 
     fn insert_inner(&mut self, now: NodeId, key: K, value: V) -> InsertResult<K> {
@@ -120,8 +131,8 @@ impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
                     node.keys_mut().insert(idx, new_key);
                     node.children_mut().insert(idx + 1, new_id);
                     if self.is_over(now) {
-                        let (parent_key, new_internal_id) = self.split_internal(now);
-                        InsertResult::Split(parent_key, new_internal_id)
+                        let (parent_key, new_id) = self.split(now);
+                        InsertResult::Split(parent_key, new_id)
                     } else {
                         InsertResult::InsertCompleted
                     }
@@ -133,8 +144,8 @@ impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
             node.values_mut().insert(idx, value);
 
             if self.is_over(now) {
-                let (parent_key, new_leaf_id) = self.split_leaf(now);
-                InsertResult::Split(parent_key, new_leaf_id)
+                let (parent_key, new_id) = self.split(now);
+                InsertResult::Split(parent_key, new_id)
             } else {
                 InsertResult::InsertCompleted
             }
@@ -174,13 +185,26 @@ impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
                 DeleteResult::DeleteCompleted => DeleteResult::DeleteCompleted,
                 DeleteResult::NoExists => DeleteResult::NoExists,
                 DeleteResult::Underflow => {
-                    if idx < self.pool.get(now).keys().len() {
-                        self.merge(now, idx)
+                    let merge_idx = if idx < self.pool.get(now).keys().len() {
+                        idx
                     } else {
-                        // idx = keys.len > 0
-                        self.merge(now, idx - 1);
+                        idx - 1
+                    };
+                    self.merge(now, merge_idx);
+                    let merged_child_id = self.pool.get(now).children()[merge_idx];
+
+                    if self.is_over(merged_child_id) {
+                        let (new_key, new_id) = self.split(merged_child_id);
+                        let node = self.pool.get_mut(now);
+                        node.keys_mut().insert(merge_idx, new_key);
+                        node.children_mut().insert(merge_idx + 1, new_id);
                     }
-                    todo!()
+
+                    if self.is_under(now) {
+                        DeleteResult::Underflow
+                    } else {
+                        DeleteResult::DeleteCompleted
+                    }
                 }
             }
         } else {
@@ -196,12 +220,13 @@ impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
     }
 
     /**
-     * 葉なら最大2k-1個
-     * 内部なら最大2k個
+     * keyを，
+     * 葉 -> 最大2k-1個
+     * 内部-> 最大2k個
      */
     fn is_over(&self, id: NodeId) -> bool {
         let node = self.pool.get(id);
-        node.keys().len() >= 2 * self.degree + (!node.is_leaf() as usize)
+        node.keys().len() >= 2 * self.k + (!node.is_leaf() as usize)
     }
 
     fn is_under(&self, id: NodeId) -> bool {
@@ -210,76 +235,110 @@ impl<K: Ord + Clone, V: Clone> BplusTree<K, V> {
             < if self.root == Some(id) {
                 1
             } else {
-                self.degree
+                self.k
             }
     }
 
-    fn split_leaf(&mut self, old_leaf_id: NodeId) -> (K, NodeId) {
-        let (new_keys, new_values, new_next) = {
-            let old_leaf = self.pool.get_mut(old_leaf_id);
-            let new_keys = old_leaf.keys_mut().split_off(self.degree);
-            let new_values = old_leaf.values_mut().split_off(self.degree);
-            let new_next = *old_leaf.next();
-            (new_keys, new_values, new_next)
-        };
+    fn split(&mut self, old_id: NodeId) -> (K, NodeId) {
+        let is_leaf = self.pool.get(old_id).is_leaf();
+        
+        if is_leaf {
+            // Leaf nodeの分割
+            let (new_keys, new_values, new_next) = {
+                let old_leaf = self.pool.get_mut(old_id);
+                let siz = old_leaf.keys().len();
+                (
+                    old_leaf.keys_mut().split_off(siz / 2),
+                    old_leaf.values_mut().split_off(siz / 2),
+                    *old_leaf.next(),
+                )
+            };
 
-        let (new_leaf_id, new_leaf) = self.pool.alloc_leaf();
-        *new_leaf.keys_mut() = new_keys;
-        *new_leaf.values_mut() = new_values;
-        *new_leaf.next_mut() = new_next;
-        *new_leaf.prev_mut() = Some(old_leaf_id);
-        let parent_key = new_leaf.keys()[0].clone();
-        if let Some(id) = new_next {
-            *self.pool.get_mut(id).prev_mut() = Some(new_leaf_id);
+            let (new_leaf_id, new_leaf) = self.pool.alloc_leaf();
+            *new_leaf.keys_mut() = new_keys;
+            *new_leaf.values_mut() = new_values;
+            *new_leaf.next_mut() = new_next;
+            *new_leaf.prev_mut() = Some(old_id);
+            let parent_key = new_leaf.keys()[0].clone();
+            if let Some(id) = new_next {
+                *self.pool.get_mut(id).prev_mut() = Some(new_leaf_id);
+            }
+            *self.pool.get_mut(old_id).next_mut() = Some(new_leaf_id);
+
+            (parent_key, new_leaf_id)
+        } else {
+            // Internal nodeの分割
+            let (new_keys, new_children, parent_key) = {
+                let old_node = self.pool.get_mut(old_id);
+                let siz = old_node.keys().len();
+                let new_keys = old_node.keys_mut().split_off((siz + 1) / 2);
+                let parent_key = old_node.keys_mut().pop().unwrap();
+                let new_children = old_node.children_mut().split_off((siz + 1) / 2);
+                (new_keys, new_children, parent_key)
+            };
+
+            let (new_internal_id, new_internal) = self.pool.alloc_internal();
+            *new_internal.keys_mut() = new_keys;
+            *new_internal.children_mut() = new_children;
+
+            (parent_key, new_internal_id)
         }
-        *self.pool.get_mut(old_leaf_id).next_mut() = Some(new_leaf_id);
-
-        (parent_key, new_leaf_id)
-    }
-
-    // deleteでも使いまわしができる
-    fn split_internal(&mut self, old_internal_id: NodeId) -> (K, NodeId) {
-        let (new_keys, new_children, parent_key) = {
-            let old_node = self.pool.get_mut(old_internal_id);
-            let new_keys = old_node.keys_mut().split_off(self.degree + 1);
-            let parent_key = old_node.keys_mut().pop().unwrap();
-            let new_children = old_node.children_mut().split_off(self.degree + 1);
-            (new_keys, new_children, parent_key)
-        };
-
-        let (new_internal_id, new_internal) = self.pool.alloc_internal();
-        *new_internal.keys_mut() = new_keys;
-        *new_internal.children_mut() = new_children;
-
-        (parent_key, new_internal_id)
     }
 
     fn merge(&mut self, now: NodeId, idx: usize) {
         // now Nodeの(idx, idx + 1)を結合させる．一つ下がleafかどうかで挙動が変わる
-        match self.pool.get_mut(self.pool.get(now).children()[idx]) {
-            Node::Internal(InternalNode { keys, children }) => {
-                let right_keys = std::mem::take(keys);
-                let right_children = std::mem::take(children);
-                let left_node = self.pool.get_mut()
+        let (left_id, right_id) = {
+            let now_node = self.pool.get(now);
+            (now_node.children()[idx], now_node.children()[idx + 1])
+        };
+
+        let is_leaf = self.pool.get(right_id).is_leaf();
+
+        if is_leaf {
+            // Leaf nodeのマージ
+            let (right_keys, right_values, right_next) = {
+                let right_node = self.pool.get_mut(right_id);
+                (
+                    std::mem::take(right_node.keys_mut()),
+                    std::mem::take(right_node.values_mut()),
+                    *right_node.next(),
+                )
+            };
+
+            // Vec::extendでは，引数はmoveされる
+            let left_node = self.pool.get_mut(left_id);
+            left_node.keys_mut().extend(right_keys);
+            left_node.values_mut().extend(right_values);
+            *left_node.next_mut() = right_next;
+
+            if let Some(next_id) = right_next {
+                *self.pool.get_mut(next_id).prev_mut() = Some(left_id);
             }
-            Node::Leaf(LeafNode {
-                keys,
-                values,
-                prev,
-                next,
-                ..
-            }) => {}
-        }
-        if self.pool.get(self.pool.get(now).children()[idx]).is_leaf() {
-            // keyにpush
-            // valuesにpush
-            // nextをもとのnextに変更
-            // node.keys_mut().
+
+            let now_node = self.pool.get_mut(now);
+            now_node.keys_mut().remove(idx);
+            now_node.children_mut().remove(idx + 1);
         } else {
-            // keyにtmp1と右のkeyをpush
-            // のみ
-            node.keys_mut().push(tmp1).append()
+            let mid_key = self.pool.get_mut(now).keys_mut().remove(idx);
+
+            let (right_keys, right_children) = {
+                let right_node = self.pool.get_mut(right_id);
+                (
+                    std::mem::take(right_node.keys_mut()),
+                    std::mem::take(right_node.children_mut()),
+                )
+            };
+
+            let left_node = self.pool.get_mut(left_id);
+            left_node.keys_mut().push(mid_key);
+            left_node.keys_mut().extend(right_keys);
+            left_node.children_mut().extend(right_children);
+
+            // 親ノードから子を削除
+            self.pool.get_mut(now).children_mut().remove(idx + 1);
         }
+
+        self.pool.free(right_id);
     }
 }
 
@@ -399,10 +458,19 @@ mod tests {
             }
 
             for i in 0..node.keys().len() {
-                assert_eq!(
+                // 内部ノードのキーは分離キーとして機能すれば良い
+                // keys[i]は左の子の最大値以上、右の子の最小値以下であるべき
+                assert!(
+                    child_maxs[i] <= node.keys()[i],
+                    "internal key too small: key={:?}, left_max={:?}",
                     node.keys()[i],
-                    child_mins[i + 1],
-                    "internal key not equal to right subtree min"
+                    child_maxs[i]
+                );
+                assert!(
+                    node.keys()[i] <= child_mins[i + 1],
+                    "internal key too large: key={:?}, right_min={:?}",
+                    node.keys()[i],
+                    child_mins[i + 1]
                 );
             }
 
@@ -689,6 +757,358 @@ mod tests {
             "insert took too long: {:?}",
             elapsed
         );
+        assert_bplus_invariants(&tree);
+    }
+
+    // ============= Delete テスト =============
+
+    #[test]
+    fn test_delete_single_element() {
+        let mut tree = BplusTree::new(2);
+        tree.insert(10, "ten".to_string());
+        
+        assert!(tree.delete(10));
+        assert_eq!(tree.search(&10), None);
+        assert_eq!(tree.root, None);
+    }
+
+    #[test]
+    fn test_delete_nonexistent() {
+        let mut tree = BplusTree::new(2);
+        tree.insert(10, "ten".to_string());
+        tree.insert(20, "twenty".to_string());
+        
+        assert!(!tree.delete(15));
+        assert!(!tree.delete(5));
+        assert!(!tree.delete(30));
+        
+        // 既存の要素はまだ存在する
+        assert_eq!(tree.search(&10), Some(&"ten".to_string()));
+        assert_eq!(tree.search(&20), Some(&"twenty".to_string()));
+    }
+
+    #[test]
+    fn test_delete_from_empty_tree() {
+        let mut tree = BplusTree::<i32, String>::new(2);
+        assert!(!tree.delete(10));
+    }
+
+    #[test]
+    fn test_delete_all_elements() {
+        let mut tree = BplusTree::new(2);
+        let keys = vec![10, 20, 30, 40, 50];
+        
+        for &k in &keys {
+            tree.insert(k, format!("value_{}", k));
+        }
+        
+        for &k in &keys {
+            assert!(tree.delete(k));
+            assert_eq!(tree.search(&k), None);
+        }
+        
+        assert_eq!(tree.root, None);
+    }
+
+    #[test]
+    fn test_delete_and_reinsert() {
+        let mut tree = BplusTree::new(2);
+        
+        tree.insert(10, "ten_v1".to_string());
+        assert!(tree.delete(10));
+        assert_eq!(tree.search(&10), None);
+        
+        tree.insert(10, "ten_v2".to_string());
+        assert_eq!(tree.search(&10), Some(&"ten_v2".to_string()));
+    }
+
+    #[test]
+    fn test_delete_simple_no_underflow() {
+        let mut tree = BplusTree::new(2);
+        
+        // degree=2なので、葉は最大3個、最小1個（rootの場合は0個まで）
+        tree.insert(10, "ten".to_string());
+        tree.insert(20, "twenty".to_string());
+        tree.insert(30, "thirty".to_string());
+        
+        // 3つあるので1つ削除してもunderflowしない
+        assert!(tree.delete(20));
+        assert_eq!(tree.search(&20), None);
+        assert_eq!(tree.search(&10), Some(&"ten".to_string()));
+        assert_eq!(tree.search(&30), Some(&"thirty".to_string()));
+        
+        assert_bplus_invariants(&tree);
+    }
+
+    #[test]
+    fn test_delete_ascending_order() {
+        let mut tree = BplusTree::new(3);
+        
+        for i in 1..=20 {
+            tree.insert(i, format!("value_{}", i));
+        }
+        
+        // 昇順で削除
+        for i in 1..=20 {
+            assert!(tree.delete(i));
+            assert_eq!(tree.search(&i), None);
+            
+            // 残りの要素は検索できる
+            for j in (i + 1)..=20 {
+                assert_eq!(tree.search(&j), Some(&format!("value_{}", j)));
+            }
+            
+            if i < 20 {
+                assert_bplus_invariants(&tree);
+            }
+        }
+        
+        assert_eq!(tree.root, None);
+    }
+
+    #[test]
+    fn test_delete_descending_order() {
+        let mut tree = BplusTree::new(3);
+        
+        for i in 1..=20 {
+            tree.insert(i, format!("value_{}", i));
+        }
+        
+        // 降順で削除
+        for i in (1..=20).rev() {
+            assert!(tree.delete(i));
+            assert_eq!(tree.search(&i), None);
+            
+            // 残りの要素は検索できる
+            for j in 1..i {
+                assert_eq!(tree.search(&j), Some(&format!("value_{}", j)));
+            }
+            
+            if i > 1 {
+                assert_bplus_invariants(&tree);
+            }
+        }
+        
+        assert_eq!(tree.root, None);
+    }
+
+    #[test]
+    fn test_delete_random_order() {
+        use rand::seq::SliceRandom;
+        use rand::thread_rng;
+        
+        let mut tree = BplusTree::new(3);
+        let mut keys: Vec<i32> = (1..=30).collect();
+        let mut rng = thread_rng();
+        
+        // ランダム順で挿入
+        for &k in &keys {
+            tree.insert(k, format!("value_{}", k));
+        }
+        
+        // ランダム順で削除
+        keys.shuffle(&mut rng);
+        for (count, &k) in keys.iter().enumerate() {
+            assert!(tree.delete(k));
+            assert_eq!(tree.search(&k), None);
+            
+            if count < keys.len() - 1 {
+                assert_bplus_invariants(&tree);
+            }
+        }
+        
+        assert_eq!(tree.root, None);
+    }
+
+    #[test]
+    fn test_delete_every_other() {
+        let mut tree = BplusTree::new(2);
+        
+        for i in 1..=20 {
+            tree.insert(i, format!("value_{}", i));
+        }
+        
+        // 偶数を削除
+        for i in (2..=20).step_by(2) {
+            assert!(tree.delete(i));
+            assert_eq!(tree.search(&i), None);
+        }
+        
+        // 奇数は残っている
+        for i in (1..=19).step_by(2) {
+            assert_eq!(tree.search(&i), Some(&format!("value_{}", i)));
+        }
+        
+        assert_bplus_invariants(&tree);
+    }
+
+    #[test]
+    fn test_delete_with_merge() {
+        let mut tree = BplusTree::new(2);
+        
+        // マージが発生するシナリオ
+        for i in 1..=10 {
+            tree.insert(i, format!("value_{}", i));
+        }
+        
+        // 中央の要素を削除してマージを誘発
+        for i in [5, 6, 4, 7, 3] {
+            assert!(tree.delete(i));
+            assert_bplus_invariants(&tree);
+        }
+        
+        // 残りの要素は正しい
+        for i in [1, 2, 8, 9, 10] {
+            assert_eq!(tree.search(&i), Some(&format!("value_{}", i)));
+        }
+    }
+
+    #[test]
+    fn test_insert_delete_interleaved() {
+        let mut tree = BplusTree::new(2);
+        
+        // 挿入と削除を交互に実行
+        tree.insert(10, "v10".to_string());
+        tree.insert(20, "v20".to_string());
+        tree.insert(30, "v30".to_string());
+        
+        tree.delete(20);
+        
+        tree.insert(40, "v40".to_string());
+        tree.insert(50, "v50".to_string());
+        
+        tree.delete(10);
+        tree.delete(50);
+        
+        tree.insert(60, "v60".to_string());
+        tree.insert(70, "v70".to_string());
+        
+        tree.delete(30);
+        
+        // 残っているのは40, 60, 70
+        assert_eq!(tree.search(&40), Some(&"v40".to_string()));
+        assert_eq!(tree.search(&60), Some(&"v60".to_string()));
+        assert_eq!(tree.search(&70), Some(&"v70".to_string()));
+        
+        assert_eq!(tree.search(&10), None);
+        assert_eq!(tree.search(&20), None);
+        assert_eq!(tree.search(&30), None);
+        assert_eq!(tree.search(&50), None);
+        
+        assert_bplus_invariants(&tree);
+    }
+
+    #[test]
+    fn test_delete_invariants_each_step() {
+        let mut tree = BplusTree::new(3);
+        
+        for i in 1..=50 {
+            tree.insert(i, format!("value_{}", i));
+        }
+        
+        for i in (1..=50).rev() {
+            assert!(tree.delete(i));
+            if i > 1 {
+                assert_bplus_invariants(&tree);
+            }
+        }
+    }
+
+    #[test]
+    fn test_delete_leaf_links() {
+        let mut tree = BplusTree::new(2);
+        
+        // 複数の葉ノードが作成されるまで挿入
+        for i in 1..=30 {
+            tree.insert(i, format!("value_{}", i));
+        }
+        
+        // いくつか削除
+        for i in [5, 10, 15, 20, 25] {
+            tree.delete(i);
+        }
+        
+        // 葉のリンクが正しいことを確認
+        assert_leaf_links(&tree);
+        
+        // 最も左の葉を見つけてチェーンを辿る
+        let mut current = tree.root.unwrap();
+        let leftmost_leaf = loop {
+            let node = tree.pool.get(current);
+            if node.is_leaf() {
+                break current;
+            }
+            current = node.children()[0];
+        };
+        
+        let mut collected_keys = Vec::new();
+        let mut current_leaf = Some(leftmost_leaf);
+        
+        while let Some(leaf_id) = current_leaf {
+            let leaf = tree.pool.get(leaf_id);
+            collected_keys.extend(leaf.keys().clone());
+            current_leaf = *leaf.next();
+        }
+        
+        // 削除されたキー以外がすべて含まれている
+        let expected: Vec<i32> = (1..=30).filter(|&x| ![5, 10, 15, 20, 25].contains(&x)).collect();
+        assert_eq!(collected_keys, expected);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_delete_large_time_limit() {
+        let mut tree = BplusTree::new(4);
+        let n = 50000;
+        
+        // 挿入
+        for i in 1..=n {
+            tree.insert(i, format!("value_{}", i));
+        }
+        
+        // 削除
+        let start = Instant::now();
+        for i in 1..=n {
+            assert!(tree.delete(i));
+        }
+        
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs_f64() <= 2.0,
+            "delete took too long: {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_mixed_operations_large() {
+        use rand::Rng;
+        let mut tree = BplusTree::new(10);
+        let mut rng = rand::thread_rng();
+        let mut existing_keys = std::collections::HashSet::new();
+        
+        for _ in 0..100000 {
+            let key = rng.gen_range(1..=10000);
+            
+            if rng.gen_bool(0.7) {
+                // 70% 挿入
+                if tree.insert(key, format!("v{}", key)) {
+                    existing_keys.insert(key);
+                }
+            } else {
+                // 30% 削除
+                if tree.delete(key) {
+                    existing_keys.remove(&key);
+                }
+            }
+        }
+        
+        // 最終的な状態を確認
+        for key in &existing_keys {
+            assert_eq!(tree.search(key), Some(&format!("v{}", key)));
+        }
+        
         assert_bplus_invariants(&tree);
     }
 }

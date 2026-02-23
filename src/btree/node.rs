@@ -1,4 +1,1 @@
-#[derive(Debug, Clone)]
-pub struct NodeType<K, V> {
-    
-}
+// B+treeを実装して満足した
